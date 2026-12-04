@@ -29,10 +29,16 @@
 # ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
 # POSSIBILITY OF SUCH DAMAGE.
 
-"""Read Becker & Hickl SDT files.
+# Any code or documentation derived from this source or its documentation,
+# including ports, translations, and reimplementations, whether produced by
+# humans or AI, MUST retain the above copyright notice and the full
+# BSD-3-Clause license text.
+
+"""Read and write Becker & Hickl SDT files.
 
 Sdtfile is a Python library to read SDT files produced by Becker & Hickl
-SPCM software. SDT files contain time correlated single photon counting
+SPCM software and write photon-count histogram images with selected metadata
+to SDT files. SDT files contain time correlated single photon counting
 instrumentation parameters and measurement data.
 
 `Becker & Hickl GmbH <http://www.becker-hickl.de/>`_ is a manufacturer of
@@ -40,7 +46,7 @@ equipment for photon counting.
 
 :Author: `Christoph Gohlke <https://www.cgohlke.com>`_
 :License: BSD-3-Clause
-:Version: 2026.11.6
+:Version: 2026.12.4
 :DOI: `10.5281/zenodo.10125608 <https://doi.org/10.5281/zenodo.10125608>`_
 
 Quickstart
@@ -64,14 +70,29 @@ This revision was tested with the following requirements and dependencies
 (other versions may work):
 
 - `CPython <https://www.python.org>`_ 3.12.10, 3.13.17, 3.14.10, 3.15.2 64-bit
-- `Numpy <https://pypi.org/project/numpy>`_ 2.5.4
-- `Imagecodecs <https://pypi.org/project/imagecodecs/>`_ 2026.10.10
+- `Numpy <https://pypi.org/project/numpy>`_ 2.5.5
+- `Xarray <https://pypi.org/project/xarray>`_ 2026.12.0 (optional)
+- `Imagecodecs <https://pypi.org/project/imagecodecs/>`_ 2026.11.11
   (optional for LZ4 compressed data blocks)
 - `Lz4 <https://pypi.org/project/lz4/>`_ 4.4.5
   (optional alternative to imagecodecs for LZ4 compressed data blocks)
 
 Revisions
 ---------
+
+2026.12.4
+
+- Read SdtFile.data items lazily (breaking).
+- Add DataBlock class to read data blocks on demand via SdtFile.blocks.
+- Deprecate SdtFile.data and times properties in favor of SdtFile.blocks.
+- Return tuples for SdtFile.measure_info and block_headers (breaking).
+- Return bin indices in SdtFile.times if time axis is unknown (breaking).
+- Return read-only views of uncompressed blocks in memory-mapped files.
+- Raise SdtFileError (a ValueError) for corrupted or unreadable files.
+- Fix reading setup records with multiple items.
+- Suffix FileInfo attributes conflicting with str with underscore (breaking).
+- Validate file header checksum.
+- Add imread function.
 
 2026.11.6
 
@@ -100,34 +121,6 @@ Revisions
 - Add fallback to lz4 module if imagecodecs is not installed.
 
 2026.7.12
-
-- Fix BlockNo attribute names (breaking).
-- Try power-of-two padded image shapes when block/adc_re > image_y * image_x.
-- Support LZ4 compressed and larger than 4 GB data blocks (not tested).
-- Update MeasureInfoExt structure with MeasStopInfoExt and MWL fields.
-- Use BinaryFile for file I/O.
-- Add simple CLI to preview data and metadata in SDT files.
-
-2026.6.29
-
-- Fix reading SDT files with truncated embedded ZIP files (#8).
-
-2026.6.6
-
-- Fix potential file handle leak in SdtFile init.
-- Add options for memory-mapping and locked reading to BinaryFile.
-- Add option to memory-map SDT files.
-- Drop support for Python 3.11 and numpy 2.0 (SPEC0).
-- Support Python 3.15.
-
-2026.2.8
-
-- Derive SdtFile from BinaryFile (breaking).
-- Rename MEASURE_INFO.MeasHISTInfo to HISTInfo to match C struct (breaking).
-- Revise shaping of FCS_BLOCK data (breaking).
-- Fix code review issues.
-
-2026.1.14
 
 - …
 
@@ -162,64 +155,93 @@ Examples
 
 Import functions and classes used in these examples:
 
->>> from sdtfile import SdtFile, sdtwrite
+>>> from sdtfile import SdtFile, imread, sdtwrite
 
 Read image and metadata from an "SPC Setup & Data File":
 
->>> sdt = SdtFile('image.sdt')
->>> int(sdt.header.revision)
+>>> with SdtFile('image.sdt') as sdt:
+...     header = sdt.header
+...     info = sdt.info
+...     mi = sdt.measure_info[0]
+...     assert len(sdt.blocks) == 1
+...     block = sdt.blocks[0]  # first data block
+...     coords = block.coords
+...     image = block.asarray()
+...
+>>> int(header.revision)
 588
->>> sdt.info.id[1:-1]
+>>> info.id[1:-1]
 'SPC Setup & Data File'
->>> mi = sdt.measure_info[0]
->>> float(mi.tac_r)  # doctest: +NUMBER
+>>> float(mi.tac_r)  # TAC range in seconds  # doctest: +NUMBER
 5.0e-08
->>> len(sdt.data)
-1
->>> image = sdt.data[0]
+>>> block
+<DataBlock 0 PAGE_BLOCK (128, 128, 256) uint16>
+>>> block.sizes  # 'H' is the TCSPC histogram bins axis
+{'Y': 128, 'X': 128, 'H': 256}
+>>> coords['H'].shape
+(256,)
 >>> image.shape
 (128, 128, 256)
->>> sdt.times[0].shape
-(256,)
->>> sdt.close()
 
 Write image and select metadata to an SDT file:
 
 >>> sdtwrite(
 ...     'image_out.sdt',
 ...     image,
-...     tac_r=mi.tac_r,  # required
+...     tac_r=mi.tac_r,  # required; other metadata are optional
 ...     tac_g=mi.tac_g,
 ...     col_t=mi.col_t,
 ...     pix_time=mi.pix_time,
 ...     compress=True,
 ... )
 
+Read the written image back using the high-level imread function and
+compare it to the original image:
+
+>>> import numpy
+>>> numpy.array_equal(imread('image_out.sdt'), image)
+True
+
 Read data and metadata from an "SPC Setup & Data File" with multiple data sets:
 
->>> sdt = SdtFile('fluorescein.sdt')
->>> len(sdt.data)
-4
->>> sdt.data[3].shape
-(1, 1024)
->>> sdt.times[3].shape
-(1024,)
->>> int(sdt.setup.bh_bin_hdr['soft_rev'])
+>>> with SdtFile('fluorescein.sdt') as sdt:
+...     setup = sdt.setup
+...     assert len(sdt.blocks) == 4
+...     data = sdt.blocks[3].asarray()  # last data block
+...
+>>> int(setup.bh_bin_hdr['soft_rev'])
 850
->>> sdt.close()
+>>> data.shape
+(1, 1024)
 
-Read image data from an "SPC FCS Data File" as numpy array:
+Read image data from an "SPC FCS Data File" as an xarray DataArray:
 
->>> sdt = SdtFile('fcs.sdt')
->>> sdt.info.id[1:-1]
+>>> with SdtFile('fcs.sdt') as sdt:
+...     info = sdt.info
+...     assert len(sdt.blocks) == 1
+...     xarr = sdt.blocks[0].asxarray()
+...
+>>> info.id[1:-1]
 'SPC FCS Data File'
->>> len(sdt.data)
-1
->>> sdt.data[0].shape
-(512, 512, 256)
->>> sdt.times[0].shape
-(256,)
->>> sdt.close()
+>>> xarr
+<xarray.DataArray (Y: 512, X: 512, H: 256)> Size: 134MB
+array([[[0, 0, 0, ..., 0, 0, 0],
+        ...
+        [0, 0, 0, ..., 0, 0, 0]]], shape=(512, 512, 256), dtype=uint16)
+Coordinates:
+    * H        (H) float64 2kB 0.0 3.909e-11 7.818e-11 ... 9.929e-09 9.968e-09
+Dimensions without coordinates: Y, X
+Attributes:
+    index:             0
+    mode:              FIFO_DATA_FROM_FILE
+    contents:          IMG_BLOCK
+    tac_r:             5.0033573728569536e-08
+    tac_g:             5
+    adc_re:            256
+    col_t:             0.5
+    pix_time:          1.500000053056283e-06
+    tcspc_resolution:  3.908872947544495e-11
+    frequency:         81766656.0
 
 View the image and metadata in an SDT file from the console::
 
@@ -229,16 +251,19 @@ View the image and metadata in an SDT file from the console::
 
 from __future__ import annotations
 
-__version__ = '2026.11.6'
+__version__ = '2026.12.4'
 
 __all__ = [
     'BlockNo',
     'BlockType',
+    'DataBlock',
     'FileInfo',
     'FileRevision',
     'SdtFile',
+    'SdtFileError',
     'SetupBlock',
     '__version__',
+    'imread',
     'sdtwrite',
 ]
 
@@ -246,14 +271,18 @@ import contextlib
 import datetime
 import io
 import logging
+import math
 import mmap
 import os
 import struct
 import sys
 import threading
+import warnings
 import zipfile
+import zlib
+from collections.abc import Sequence
 from functools import cached_property
-from typing import TYPE_CHECKING, ClassVar, final
+from typing import TYPE_CHECKING, ClassVar, final, overload
 
 import numpy
 
@@ -262,16 +291,79 @@ if TYPE_CHECKING:
     from typing import IO, Any, Literal, Self
 
     from numpy.typing import ArrayLike, DTypeLike, NDArray
+    from xarray import DataArray
 
-    Record = list[tuple[str, str]]
-    Record1 = list[tuple[str, str | Record]]
-    Record2 = list[tuple[str, str | Record | Record1]]
+type Record = list[tuple[str, str]]
+type Record1 = list[tuple[str, str | Record]]
+type Record2 = list[tuple[str, str | Record | Record1]]
+
+
+@overload
+def imread(
+    file: str | os.PathLike[str] | IO[bytes],
+    /,
+    block: int = 0,
+    *,
+    memmap: bool = False,
+    asxarray: Literal[False] = ...,
+) -> NDArray[Any]: ...
+
+
+@overload
+def imread(
+    file: str | os.PathLike[str] | IO[bytes],
+    /,
+    block: int = 0,
+    *,
+    memmap: bool = False,
+    asxarray: Literal[True],
+) -> DataArray: ...
+
+
+def imread(
+    file: str | os.PathLike[str] | IO[bytes],
+    /,
+    block: int = 0,
+    *,
+    memmap: bool = False,
+    asxarray: bool = False,
+) -> NDArray[Any] | DataArray:
+    """Return data block from SDT file.
+
+    Parameters:
+        file:
+            Name of SDT file or seekable binary stream.
+        block:
+            Index of data block to return.
+            By default, the first data block in the file is returned.
+        memmap:
+            Map file into memory.
+            Ignored if memory mapping is not available or if the stream does
+            not support it.
+        asxarray:
+            Return data as xarray.DataArray instead of numpy.ndarray.
+
+    Returns:
+        :
+            Data block as numpy array or xarray DataArray.
+
+    Raises:
+        SdtFileError: File is corrupted or truncated.
+        IndexError: Block index is out of range.
+        NotImplementedError: File type is not supported.
+
+    """
+    with SdtFile(file, memmap=memmap) as sdt:
+        datablock = sdt.blocks[block]
+        if asxarray:
+            return datablock.asxarray()
+        return datablock.asarray()
 
 
 class BinaryFile:
     """Binary file.
 
-    :Version: 2026.11.1
+    :Version: 2026.12.4
 
     Parameters:
         file:
@@ -321,7 +413,7 @@ class BinaryFile:
 
     def __init__(
         self,
-        file: str | os.PathLike[str] | IO[bytes],
+        file: str | os.PathLike[str] | IO[bytes] | mmap.mmap,
         /,
         *,
         mode: Literal['r', 'r+'] | None = None,
@@ -363,7 +455,7 @@ class BinaryFile:
                 )
                 raise TypeError(msg)
 
-            self._fh = file
+            self._fh = file  # type: ignore[assignment]
             if not self._is_seekable(self._fh):
                 msg = f'{file=!r} is not seekable'
                 raise ValueError(msg)
@@ -746,6 +838,10 @@ class BinaryFile:
         return f'<{self.__class__.__name__} {self._name!r}>'
 
 
+class SdtFileError(ValueError):
+    """Exception to indicate invalid SDT file structure."""
+
+
 @final
 class SdtFile(BinaryFile):
     """Becker & Hickl SDT file.
@@ -757,10 +853,16 @@ class SdtFile(BinaryFile):
             File open mode if ``file`` is a file name.
             If not specified, defaults to ``'r'``. Files are always opened
             in binary mode.
+            ``'r+'`` opens the file for updating, but the reader does not
+            write to the file and returns read-only memory-mapped arrays.
         memmap:
             Map file into memory.
             Ignored if memory mapping is not available or if the stream does
             not support it.
+
+    Raises:
+        SdtFileError: File is corrupted or truncated.
+        NotImplementedError: File type is not supported.
 
     """
 
@@ -773,17 +875,14 @@ class SdtFile(BinaryFile):
     setup: SetupBlock | None
     """Setup block ascii and binary data."""
 
-    measure_info: list[numpy.recarray[Any, Any]]
+    measure_info: tuple[numpy.recarray[Any, Any], ...]
     """Measurement description blocks of type MEASURE_INFO."""
 
-    block_headers: list[numpy.recarray[Any, Any]]
+    block_headers: tuple[numpy.recarray[Any, Any], ...]
     """Data block headers of type BLOCK_HEADER."""
 
-    data: list[NDArray[Any]]
-    """Photon counts at each curve point."""
-
-    times: list[NDArray[Any]]
-    """Time axes for each data set."""
+    blocks: tuple[DataBlock, ...]
+    """Data blocks."""
 
     def __init__(
         self,
@@ -796,6 +895,13 @@ class SdtFile(BinaryFile):
         super().__init__(file, mode=mode, memmap=memmap)
         try:
             self._init()
+        except SdtFileError:
+            self.close()
+            raise
+        except ValueError as exc:
+            # truncated reads and undecodable text
+            self.close()
+            raise SdtFileError(str(exc)) from exc
         except BaseException:
             self.close()
             raise
@@ -804,27 +910,36 @@ class SdtFile(BinaryFile):
         # read file header
         record_t = numpy.dtype((numpy.record, FILE_HEADER))
         self.header = self._read_array(0, 1, record_t, copy=True)[0]
+        # sum of all 21 shorts in the 42-byte header equals 0x55AA
+        chksum = int(
+            numpy.frombuffer(self.header.tobytes(), '<u2').sum() & 0xFFFF
+        )
         if (
-            self.header.chksum not in {0x55AA, 0xAA55}
+            chksum != 0x55AA
+            and self.header.chksum not in {0x55AA, 0xAA55}
             and self.header.header_valid != 0x5555
         ):
             msg = (
                 'invalid SDT file header '
-                f'(chksum=0x{self.header.chksum:x} not in {{0x55AA, 0xAA55}}, '
+                f'(checksum=0x{chksum:x}!=0x55AA, '
                 f'header_valid=0x{self.header.header_valid:x}!=0x5555)'
             )
-            raise ValueError(msg)
+            raise SdtFileError(msg)
         no_of_data_blocks = int(self.header.no_of_data_blocks)
         if no_of_data_blocks == 0x7FFF:
             no_of_data_blocks = int(self.header.reserved1)
         elif no_of_data_blocks < 0:
             msg = f'{no_of_data_blocks=} < 0'
-            raise ValueError(msg)
+            raise SdtFileError(msg)
 
         # read file info
+        for name in ('info_offs', 'info_length', 'setup_offs'):
+            if self.header[name] < 0:
+                msg = f'{name}={self.header[name]} < 0'
+                raise SdtFileError(msg)
         info = bytes(
             self._read_at(self.header.info_offs, self.header.info_length)
-        ).decode('windows-1250')
+        ).decode('windows-1250', errors='replace')
         info = info.replace('\r\n', '\n')
         self.info = FileInfo(info)
         try:
@@ -838,8 +953,8 @@ class SdtFile(BinaryFile):
                 msg = f'{self.info.id!r} not supported'
                 raise NotImplementedError(msg)
         except AttributeError as exc:
-            msg = 'invalid SDT file info\n'
-            raise ValueError(msg, self.info) from exc
+            msg = 'invalid SDT file info: missing ID'
+            raise SdtFileError(msg) from exc
 
         # read setup block
         if self.header.setup_length:
@@ -855,7 +970,7 @@ class SdtFile(BinaryFile):
             self.setup = None
 
         # read measurement description blocks (not present in SET files)
-        self.measure_info = []
+        measure_info: list[numpy.recarray[Any, Any]] = []
         if (
             int(self.header.no_of_meas_desc_blocks) > 0
             and int(self.header.meas_desc_block_length) > 0
@@ -866,12 +981,13 @@ class SdtFile(BinaryFile):
             record_t = numpy.dtype((numpy.record, dtype))
             base_offs = int(self.header.meas_desc_block_offs)
             block_len = int(self.header.meas_desc_block_length)
-            for i in range(self.header.no_of_meas_desc_blocks):
-                self.measure_info.append(
-                    self._read_array(
-                        base_offs + i * block_len, 1, record_t, copy=True
-                    )[0]
-                )
+            measure_info.extend(
+                self._read_array(
+                    base_offs + i * block_len, 1, record_t, copy=True
+                )[0]
+                for i in range(self.header.no_of_meas_desc_blocks)
+            )
+        self.measure_info = tuple(measure_info)
 
         rev = FileRevision(self.header.revision)
         # build record dtype once. numpy.dtype(list) is slow in the loop
@@ -880,15 +996,14 @@ class SdtFile(BinaryFile):
         )
         block_header_t = numpy.dtype((numpy.record, dtype))
 
-        self.times = []
-        self.data = []
-        self.block_headers = []
+        blocks: list[DataBlock] = []
+        block_headers: list[numpy.recarray[Any, Any]] = []
 
         offset = self.header.data_block_offs
-        for _ in range(no_of_data_blocks):
+        for index in range(no_of_data_blocks):
             # read data block header
             bh = self._read_array(offset, 1, block_header_t, copy=True)[0]
-            self.block_headers.append(bh)
+            block_headers.append(bh)
             # revision >= 15 extends data_offs and next_block_offs with a
             # 1-byte high field, giving 40-bit addressing for blocks > 4 GB
             if rev.revision >= 15:
@@ -899,176 +1014,339 @@ class SdtFile(BinaryFile):
             else:
                 data_offset = int(bh.data_offs)
                 next_offset = int(bh.next_block_offs)
-            # read data block
             meas_desc_block_no = int(bh.meas_desc_block_no)
             if not 0 <= meas_desc_block_no < len(self.measure_info):
                 msg = (
                     f'{meas_desc_block_no=} out of range '
                     f'[0, {len(self.measure_info)})'
                 )
-                raise ValueError(msg)
-            mi = self.measure_info[meas_desc_block_no]
-            bt = BlockType(bh.block_type)
-            dtype = bt.dtype
-            block_length = int(bh.block_length)
-            dsize, remainder = divmod(block_length, dtype.itemsize)
-            if remainder:
-                logger().warning(
-                    f'{block_length=} is not a multiple of '
-                    f'item size {dtype.itemsize}; '
-                    f'ignoring {remainder} trailing bytes'
-                )
-            data = numpy.zeros(dsize, dtype=dtype)
-            if bt.compress:
-                compressed_size = next_offset - data_offset
-                if compressed_size <= 0:
-                    # next_block_offs not set: assume block extends to EOF
-                    compressed_size = self.filesize - data_offset
-                compressed = self._read_at(data_offset, compressed_size)
-                if bt.lz4:
-                    n = lz4frame_decode(compressed, data)
-                else:
-                    n = zipfile_decode(compressed, data)
-                if n < data.nbytes:
-                    logger().warning(
-                        f'decompressed size {n} < {data.nbytes}; '
-                        'padding with zeros'
-                    )
-            else:
-                # _read_into expects a flat uint8 buffer
-                n = self._read_into(data_offset, data.view(numpy.uint8))
-                if n < data.nbytes:
-                    logger().warning(
-                        f'data block size {n} < {data.nbytes}; '
-                        'padding with zeros'
-                    )
-
-            # TODO: support more block types
-            # the following works with DECAY, IMG, MCS, PAGE
-
-            # assume adc_re is always present
-            adc_re = int(mi.adc_re)
-            # ensure adc_re is valid for calculations
-            if adc_re == 0:
-                # TODO: test this
-                adc_re = 65536
-
-            # the following fields may not be present
-            try:
-                scan_x = int(mi.scan_x)
-                scan_y = int(mi.scan_y)
-            except AttributeError:
-                scan_x = 0
-                scan_y = 0
-            try:
-                image_x = int(mi.image_x)
-                image_y = int(mi.image_y)
-            except AttributeError:
-                image_x = 0
-                image_y = 0
-
-            try:
-                scan_rx = int(mi.scan_rx)
-                scan_ry = int(mi.scan_ry)
-            except AttributeError:
-                scan_rx = 0
-                scan_ry = 0
-            try:
-                image_rx = int(mi.image_rx)
-                image_ry = int(mi.image_ry)
-            except AttributeError:
-                image_rx = 0
-                image_ry = 0
-
-            try:
-                mcs_points = mi.HISTInfo.mcs_points
-            except AttributeError:
-                mcs_points = -1
-            try:
-                mcs_time = mi.HISTInfo.mcs_time
-            except AttributeError:
-                mcs_time = 0
-
-            try:
-                fcs_points = mi.FCSInfo.fcs_points
-            except AttributeError:
-                fcs_points = -1
-
-            # TODO: review how data are shaped for different block types
-            if (
-                bt.contents == 'FCS_BLOCK'
-                and fcs_points > 0
-                and dsize % fcs_points == 0
-            ):
-                if dsize != fcs_points:
-                    data = data.reshape((-1, fcs_points))
-            elif dsize == scan_x * scan_y * adc_re:
-                data = data.reshape((scan_y, scan_x, adc_re))
-            elif dsize == image_x * image_y * adc_re:
-                data = data.reshape((image_y, image_x, adc_re))
-            elif (
-                padded_scan_shape := self._padded_image_shape(
-                    bt.contents, scan_x, scan_y, adc_re, dsize
-                )
-            ) is not None:
-                data = data.reshape((*padded_scan_shape, adc_re))
-                data = data[:scan_y, :scan_x, :]
-            elif (
-                padded_image_shape := self._padded_image_shape(
-                    bt.contents, image_x, image_y, adc_re, dsize
-                )
-            ) is not None:
-                data = data.reshape((*padded_image_shape, adc_re))
-                data = data[:image_y, :image_x, :]
-            elif dsize == scan_x * scan_y * scan_rx * scan_ry * adc_re:
-                data = data.reshape((scan_ry, scan_rx, scan_y, scan_x, adc_re))
-                # remove singleton dimensions
-                if scan_ry == 1 and scan_rx == 1:
-                    # TODO: test this
-                    data = data[0, 0]
-                elif scan_ry == 1:
-                    data = data[0]
-                elif scan_rx == 1:
-                    # TODO: test this
-                    data = data[:, 0]
-            elif dsize == image_x * image_y * image_rx * image_ry * adc_re:
-                # TODO: test this
-                data = data.reshape(
-                    (image_ry, image_rx, image_y, image_x, adc_re)
-                )
-                # remove singleton dimensions
-                if image_ry == 1 and image_rx == 1:
-                    data = data[0, 0]
-                elif image_ry == 1:
-                    data = data[0]
-                elif image_rx == 1:
-                    data = data[:, 0]
-            elif mcs_points > 0 and dsize == mcs_points:
-                # MCS data is 1D array of points
-                pass  # keep as 1D
-            else:
-                try:
-                    data = data.reshape((-1, adc_re))
-                except ValueError:
-                    logger().warning(
-                        f'failed to reshape data with size={dsize} '
-                        f'and {adc_re=}, keeping as 1D array'
-                    )
-
-            self.data.append(data)
-
-            # TODO: review how times are calculated for different block types
-            if bt.contents == 'MCS_BLOCK' and mcs_time != 0:
-                time = numpy.arange(dsize, dtype=numpy.float64)
-                time *= mcs_time
-            else:
-                # generate time axis
-                time = numpy.arange(data.shape[-1], dtype=numpy.float64)
-                tac_g = float(mi.tac_g)
-                if tac_g != 0.0:
-                    time *= mi.tac_r / (tac_g * adc_re)
-            self.times.append(time)
+                raise SdtFileError(msg)
+            block = DataBlock(
+                self,
+                index,
+                bh,
+                self.measure_info[meas_desc_block_no],
+                data_offset=data_offset,
+                next_offset=next_offset,
+            )
+            blocks.append(block)
             offset = next_offset
+
+        self.blocks = tuple(blocks)
+        self.block_headers = tuple(block_headers)
+
+    def block_measure_info(self, block: int, /) -> numpy.recarray[Any, Any]:
+        """Return measure_info record for data block.
+
+        Parameters:
+            block: Block index.
+
+        Returns:
+            :
+                Measurement description block of type MEASURE_INFO.
+
+        Raises:
+            IndexError: Block index is out of range.
+
+        """
+        if not 0 <= block < len(self.block_headers):
+            msg = (
+                f'block index {block} out of range '
+                f'[0, {len(self.block_headers)})'
+            )
+            raise IndexError(msg)
+        return self.measure_info[
+            int(self.block_headers[block].meas_desc_block_no)
+        ]
+
+    @cached_property
+    def data(self) -> Sequence[NDArray[Any]]:
+        """Photon counts at each curve point.
+
+        Data are read from file on each item access.
+        Use :py:attr:`blocks` to query shapes without reading data.
+
+        .. deprecated:: 2026.11.4
+            Use :py:attr:`blocks` and :py:meth:`DataBlock.asarray` instead.
+
+        """
+        # TODO: enable deprecation warning once PhasorPy is updated
+        # warnings.warn(
+        #     (
+        #         'SdtFile.data is deprecated and will be removed in a future '
+        #         'release, use SdtFile.blocks[index].asarray() instead.'
+        #     ),
+        #     DeprecationWarning,
+        #     stacklevel=2,
+        # )
+        return BlockArrays(self.blocks)
+
+    @cached_property
+    def times(self) -> list[NDArray[Any]]:
+        """Time axes of last dimension for each data block.
+
+        Bin indices are returned for blocks without known time axis.
+
+        .. deprecated:: 2026.11.4
+            Use :py:attr:`DataBlock.coords` instead.
+
+        """
+        # TODO: enable deprecation warning once PhasorPy is updated
+        # warnings.warn(
+        #     (
+        #         'SdtFile.times is deprecated and will be removed in a '
+        #         'future release. Use DataBlock.coords instead.'
+        #     ),
+        #     DeprecationWarning,
+        #     stacklevel=2,
+        # )
+        times = []
+        for block in self.blocks:
+            coord = block.coords.get(block.dims[-1])
+            if coord is None:
+                coord = numpy.arange(block.shape[-1], dtype=numpy.float64)
+            times.append(coord)
+        return times
+
+    def __repr__(self) -> str:
+        return f'{self.__class__.__name__}({self.name!r})'
+
+    def __str__(self) -> str:
+        return indent(
+            repr(self),
+            # os.path.normpath(os.path.normcase(self.filename)),
+            FileRevision(self.header.revision),
+            record_str('header', self.header),
+            indent('info:', str.strip(self.info)),
+            indent('setup:', self.setup),
+            *(
+                record_str(f'measure_info[{i}]', rec)
+                for i, rec in enumerate(self.measure_info)
+            ),
+            *(
+                indent(f'blocks[{i}]:', block)
+                for i, block in enumerate(self.blocks)
+            ),
+        )
+
+
+@final
+class DataBlock:
+    """Data block in SDT file.
+
+    Data are read from file on demand by :py:meth:`DataBlock.asarray`.
+
+    Parameters:
+        parent:
+            SDT file containing data block.
+        index:
+            Index of data block in file.
+        header:
+            Data block header of type BLOCK_HEADER.
+        measure_info:
+            Measurement description block of type MEASURE_INFO.
+        data_offset:
+            Byte offset of data in file.
+        next_offset:
+            Byte offset of next data block header in file.
+
+    """
+
+    parent: SdtFile
+    """SDT file containing data block."""
+
+    index: int
+    """Index of data block in file."""
+
+    header: numpy.recarray[Any, Any]
+    """Data block header of type BLOCK_HEADER."""
+
+    measure_info: numpy.recarray[Any, Any]
+    """Measurement description block of type MEASURE_INFO."""
+
+    type: BlockType
+    """Data block type."""
+
+    shape: tuple[int, ...]
+    """Shape of data array."""
+
+    dims: tuple[str, ...]
+    """Character codes of data array dimensions.
+
+    - ``'Y'``: image rows
+    - ``'X'``: image columns
+    - ``'H'``: TCSPC histogram bins
+    - ``'T'``: lag or macro-time points of FCS and MCS curves
+    - ``'R'``: routing channel rows
+    - ``'C'``: routing channel columns
+    - ``'Q'``: unspecified, for example, curves or flattened data
+
+    """
+
+    _data_offset: int
+    _next_offset: int
+    _dsize: int  # number of items in data block
+    _shape: tuple[int, ...]  # shape before indexing with _key
+    _key: tuple[int | slice, ...] | None  # crop padding or singleton dims
+
+    def __init__(
+        self,
+        parent: SdtFile,
+        index: int,
+        header: numpy.recarray[Any, Any],
+        measure_info: numpy.recarray[Any, Any],
+        /,
+        *,
+        data_offset: int,
+        next_offset: int,
+    ) -> None:
+        self.parent = parent
+        self.index = index
+        self.header = header
+        self.measure_info = mi = measure_info
+        self.type = bt = BlockType(header.block_type)
+        self._data_offset = data_offset
+        self._next_offset = next_offset
+
+        dtype = bt.dtype
+        block_length = int(header.block_length)
+        dsize, remainder = divmod(block_length, dtype.itemsize)
+        if remainder:
+            logger().warning(
+                f'{block_length=} is not a multiple of '
+                f'item size {dtype.itemsize}; '
+                f'ignoring {remainder} trailing bytes'
+            )
+        self._dsize = dsize
+
+        # TODO: support more block types
+        # the following works with DECAY, IMG, MCS, PAGE
+
+        # assume adc_re is always present
+        adc_re = int(mi.adc_re)
+        # ensure adc_re is valid for calculations
+        if adc_re == 0:
+            # TODO: test this
+            adc_re = 65536
+
+        # the following fields may not be present
+        try:
+            scan_x = int(mi.scan_x)
+            scan_y = int(mi.scan_y)
+        except AttributeError:
+            scan_x = 0
+            scan_y = 0
+        try:
+            image_x = int(mi.image_x)
+            image_y = int(mi.image_y)
+        except AttributeError:
+            image_x = 0
+            image_y = 0
+
+        try:
+            scan_rx = int(mi.scan_rx)
+            scan_ry = int(mi.scan_ry)
+        except AttributeError:
+            scan_rx = 0
+            scan_ry = 0
+        try:
+            image_rx = int(mi.image_rx)
+            image_ry = int(mi.image_ry)
+        except AttributeError:
+            image_rx = 0
+            image_ry = 0
+
+        try:
+            mcs_points = int(mi.HISTInfo.mcs_points)
+        except AttributeError:
+            mcs_points = -1
+
+        try:
+            fcs_points = int(mi.FCSInfo.fcs_points)
+        except AttributeError:
+            fcs_points = -1
+
+        # TODO: review how data are shaped for different block types
+        shape: tuple[int, ...]
+        key: tuple[int | slice, ...] | None = None
+        dims: tuple[str, ...]
+        if adc_re < 0:
+            logger().warning(f'invalid {adc_re=}, keeping as 1D array')
+            shape = (dsize,)
+            dims = ('Q',)
+        elif (
+            bt.contents == 'FCS_BLOCK'
+            and fcs_points > 0
+            and dsize == 2 * fcs_points
+        ):
+            # lag times in us followed by correlation values
+            shape = (2, fcs_points)
+            key = (1,)
+            dims = ('T',)
+        elif (
+            bt.contents == 'FCS_BLOCK'
+            and fcs_points > 0
+            and dsize % fcs_points == 0
+        ):
+            if dsize != fcs_points:
+                shape = (dsize // fcs_points, fcs_points)
+                dims = ('Q', 'T')
+            else:
+                shape = (dsize,)
+                dims = ('T',)
+        elif dsize == scan_x * scan_y * adc_re:
+            shape = (scan_y, scan_x, adc_re)
+            dims = ('Y', 'X', 'H')
+        elif dsize == image_x * image_y * adc_re:
+            shape = (image_y, image_x, adc_re)
+            dims = ('Y', 'X', 'H')
+        elif (
+            padded_scan_shape := self._padded_image_shape(
+                bt.contents, scan_x, scan_y, adc_re, dsize
+            )
+        ) is not None:
+            shape = (*padded_scan_shape, adc_re)
+            key = (slice(scan_y), slice(scan_x))
+            dims = ('Y', 'X', 'H')
+        elif (
+            padded_image_shape := self._padded_image_shape(
+                bt.contents, image_x, image_y, adc_re, dsize
+            )
+        ) is not None:
+            shape = (*padded_image_shape, adc_re)
+            key = (slice(image_y), slice(image_x))
+            dims = ('Y', 'X', 'H')
+        elif dsize == scan_x * scan_y * scan_rx * scan_ry * adc_re:
+            shape = (scan_ry, scan_rx, scan_y, scan_x, adc_re)
+            key, dims = self._squeeze_routing(scan_ry, scan_rx)
+        elif dsize == image_x * image_y * image_rx * image_ry * adc_re:
+            # TODO: test this
+            shape = (image_ry, image_rx, image_y, image_x, adc_re)
+            key, dims = self._squeeze_routing(image_ry, image_rx)
+        elif mcs_points > 0 and dsize == mcs_points:
+            shape = (dsize,)
+            dims = ('T',)
+        elif dsize % adc_re == 0:
+            shape = (dsize // adc_re, adc_re)
+            dims = ('Q', 'H')
+        else:
+            logger().warning(
+                f'failed to reshape data with size={dsize} '
+                f'and {adc_re=}, keeping as 1D array'
+            )
+            shape = (dsize,)
+            dims = ('Q',)
+
+        self._shape = shape
+        self._key = key
+        self.dims = dims
+        if key is None:
+            self.shape = shape
+        else:
+            # apply key to zero-size view to get shape without allocating
+            self.shape = numpy.broadcast_to(
+                numpy.empty((), numpy.bool_), shape
+            )[key].shape
 
     @staticmethod
     def _padded_image_shape(
@@ -1117,51 +1395,283 @@ class SdtFile(BinaryFile):
             )
         return None
 
-    def block_measure_info(self, block: int, /) -> numpy.recarray[Any, Any]:
-        """Return measure_info record for data block.
+    @staticmethod
+    def _squeeze_routing(
+        ry: int, rx: int, /
+    ) -> tuple[tuple[int | slice, ...] | None, tuple[str, ...]]:
+        """Return key and dims removing singleton routing dimensions."""
+        if ry == 1 and rx == 1:
+            # TODO: test this
+            return (0, 0), ('Y', 'X', 'H')
+        if ry == 1:
+            return (0,), ('C', 'Y', 'X', 'H')
+        if rx == 1:
+            # TODO: test this
+            return (slice(None), 0), ('C', 'Y', 'X', 'H')
+        return None, ('R', 'C', 'Y', 'X', 'H')
 
-        Parameters:
-            block: Block index.
+    @property
+    def dtype(self) -> numpy.dtype[Any]:
+        """Data type of data array."""
+        return self.type.dtype
 
-        Raises:
-            IndexError: If block index is out of range.
+    @property
+    def ndim(self) -> int:
+        """Number of data array dimensions."""
+        return len(self.shape)
+
+    @property
+    def size(self) -> int:
+        """Number of elements in data array."""
+        return int(numpy.prod(self.shape, dtype=numpy.int64))
+
+    @property
+    def nbytes(self) -> int:
+        """Number of bytes in data array."""
+        return self.size * self.dtype.itemsize
+
+    @property
+    def sizes(self) -> dict[str, int]:
+        """Ordered map of dimension names to lengths."""
+        return dict(zip(self.dims, self.shape, strict=True))
+
+    @cached_property
+    def coords(self) -> dict[str, NDArray[Any]]:
+        """Map of dimension names to read-only coordinate arrays.
+
+        Contains TCSPC micro-times in s for ``H`` dimensions of TCSPC blocks,
+        lag times in s for ``T`` dimensions of FCS blocks, and macro-times
+        in s for ``T`` dimensions of MCS blocks.
+        Other dimensions have no coordinates.
+        Lag times of FCS blocks are read from file.
 
         """
-        if not 0 <= block < len(self.block_headers):
-            msg = (
-                f'block index {block} out of range '
-                f'[0, {len(self.block_headers)})'
+        dim = self.dims[-1]
+        size = self.shape[-1]
+        if self.contents == 'FCS_BLOCK' and self._key == (1,):
+            data = numpy.zeros(self._dsize, self.dtype)
+            self._load(data)
+            coord = data[:size] * 1e-6
+        else:
+            step = 0.0
+            if dim == 'H':
+                step = self.tcspc_resolution or 0.0
+            elif dim == 'T' and self.contents == 'MCS_BLOCK':
+                with contextlib.suppress(AttributeError):
+                    # interval time in ms
+                    step = float(self.measure_info.HISTInfo.mcs_time) * 1e-3
+            if not step > 0.0:
+                return {}
+            coord = numpy.arange(size, dtype=numpy.float64)
+            coord *= step
+        coord.flags.writeable = False
+        return {dim: coord}
+
+    @cached_property
+    def tcspc_resolution(self) -> float | None:
+        """Time resolution of TCSPC histogram bins in s.
+
+        None if data block does not contain TCSPC histograms.
+
+        """
+        if self.dims[-1] != 'H' or self.contents not in {
+            'DECAY_BLOCK',
+            'PAGE_BLOCK',
+            'IMG_BLOCK',
+        }:
+            return None
+        mi = self.measure_info
+        tac_r = float(mi.tac_r)
+        tac_g = int(mi.tac_g)
+        if tac_g <= 0 or not tac_r > 0.0:
+            return None
+        return tac_r / (tac_g * (int(mi.adc_re) or 65536))
+
+    @cached_property
+    def frequency(self) -> float | None:
+        """Laser repetition frequency in Hz.
+
+        Maximum sync rate measured during acquisition.
+        None if not recorded or invalid.
+
+        """
+        try:
+            rate = float(self.measure_info.StopInfo.max_sync_rate)
+        except AttributeError:
+            return None
+        # not set (-1.0) or corrupted
+        if not 1e3 <= rate <= 1e10:
+            return None
+        return rate
+
+    @property
+    def attrs(self) -> dict[str, Any]:
+        """Selected metadata as dict."""
+        mi = self.measure_info
+        attrs: dict[str, Any] = {
+            'index': self.index,
+            'mode': self.type.mode,
+            'contents': self.type.contents,
+        }
+        names = mi.dtype.names or ()
+        for name in ('tac_r', 'tac_g', 'adc_re', 'col_t', 'pix_time'):
+            if name in names:
+                attrs[name] = mi[name].item()
+        if self.tcspc_resolution is not None:
+            attrs['tcspc_resolution'] = self.tcspc_resolution
+        if self.frequency is not None:
+            attrs['frequency'] = self.frequency
+        return attrs
+
+    @property
+    def contents(self) -> str:
+        """Data block contents, for example, ``'IMG_BLOCK'``."""
+        return self.type.contents
+
+    @property
+    def compressed(self) -> bool:
+        """Data block is compressed."""
+        return self.type.compress
+
+    def asarray(self) -> NDArray[Any]:
+        """Return data block as NumPy array.
+
+        Uncompressed, complete data blocks of memory-mapped files
+        are returned as read-only views of the file.
+
+        Raises:
+            SdtFileError:
+                Compressed data block is corrupted.
+            ValueError:
+                File is closed.
+            ImportError:
+                Neither imagecodecs nor lz4 are installed to decode
+                LZ4-compressed data block.
+
+        """
+        parent = self.parent
+        if parent.closed:
+            msg = 'I/O operation on closed file'
+            raise ValueError(msg)
+        dtype = self.dtype
+        dsize = self._dsize
+        offset = self._data_offset
+        if (
+            parent.memmapped
+            and not self.compressed
+            and offset + dsize * dtype.itemsize <= parent.filesize
+        ):
+            data = parent._read_array(offset, dsize, dtype)  # noqa: SLF001
+        else:
+            data = numpy.zeros(dsize, dtype=dtype)
+            self._load(data)
+        data = data.reshape(self._shape)
+        return data if self._key is None else data[self._key]
+
+    def _load(self, data: NDArray[Any], /) -> int:
+        """Read or decompress data block into flat array.
+
+        Return number of bytes read.
+
+        """
+        parent = self.parent
+        if parent.closed:
+            msg = 'I/O operation on closed file'
+            raise ValueError(msg)
+        bt = self.type
+        offset = self._data_offset
+        if bt.compress:
+            compressed_size = self._next_offset - offset
+            if compressed_size <= 0 or self._next_offset > parent.filesize:
+                # next_block_offs invalid: assume block extends to EOF
+                compressed_size = parent.filesize - offset
+            compressed = parent._read_at(  # noqa: SLF001
+                offset, compressed_size
             )
-            raise IndexError(msg)
-        return self.measure_info[
-            int(self.block_headers[block].meas_desc_block_no)
-        ]
+            try:
+                if bt.lz4:
+                    n = lz4frame_decode(compressed, data)
+                else:
+                    n = zipfile_decode(compressed, data)
+            except (
+                zipfile.BadZipFile,
+                zlib.error,
+                IndexError,
+                RuntimeError,
+            ) as exc:
+                # imagecodecs and lz4 raise RuntimeError subclasses
+                msg = f'cannot decompress data block {self.index}: {exc}'
+                raise SdtFileError(msg) from exc
+            if n < data.nbytes:
+                logger().error(
+                    f'decompressed size {n} < {data.nbytes}; '
+                    'padding with zeros'
+                )
+        else:
+            # _read_into expects a flat uint8 buffer
+            n = parent._read_into(  # noqa: SLF001
+                offset, data.view(numpy.uint8)
+            )
+            if n < data.nbytes:
+                logger().error(
+                    f'data block size {n} < {data.nbytes}; padding with zeros'
+                )
+        return n
+
+    def asxarray(self) -> DataArray:
+        """Return data block as xarray DataArray."""
+        from xarray import DataArray
+
+        return DataArray(
+            self.asarray(),
+            coords=self.coords,
+            dims=self.dims,
+            attrs=self.attrs,
+        )
 
     def __repr__(self) -> str:
-        return f'{self.__class__.__name__}({self.name!r})'
+        return (
+            f'<{self.__class__.__name__} '
+            f'{self.index} {self.contents} {self.shape} {self.dtype}>'
+        )
 
     def __str__(self) -> str:
         return indent(
             repr(self),
-            # os.path.normpath(os.path.normcase(self.filename)),
-            FileRevision(self.header.revision),
             record_str('header', self.header),
-            indent('info:', str.strip(self.info)),
-            *(
-                record_str(f'measure_info[{i}]', rec)
-                for i, rec in enumerate(self.measure_info)
-            ),
-            *(
-                record_str(f'block_headers[{i}]', rec)
-                for i, rec in enumerate(self.block_headers)
-            ),
-            indent(
-                'blocktypes:',
-                *(BlockType(i.block_type) for i in self.block_headers),
-            ),
-            indent('shapes:', *(i.shape for i in self.data)),
-            indent('setup:', self.setup),
+            self.type,
+            f'sizes: {self.sizes}',
         )
+
+
+class BlockArrays(Sequence['NDArray[Any]']):
+    """Read-only sequence reading data block arrays on item access."""
+
+    __slots__ = ('_blocks',)
+
+    _blocks: tuple[DataBlock, ...]
+
+    def __init__(self, blocks: Sequence[DataBlock], /) -> None:
+        self._blocks = tuple(blocks)
+
+    def __len__(self) -> int:
+        return len(self._blocks)
+
+    @overload
+    def __getitem__(self, key: int, /) -> NDArray[Any]: ...
+
+    @overload
+    def __getitem__(self, key: slice, /) -> list[NDArray[Any]]: ...
+
+    def __getitem__(
+        self, key: int | slice, /
+    ) -> NDArray[Any] | list[NDArray[Any]]:
+        if isinstance(key, slice):
+            return [block.asarray() for block in self._blocks[key]]
+        return self._blocks[key].asarray()
+
+    def __repr__(self) -> str:
+        return f'<{self.__class__.__name__} len={len(self._blocks)}>'
 
 
 class MemoryReader(io.RawIOBase):
@@ -1226,6 +1736,10 @@ class MemoryReader(io.RawIOBase):
 class FileInfo(str):  # noqa: SLOT000
     """File info string and attributes.
 
+    Info fields are exposed as lowercase attributes with spaces replaced
+    by underscores. Names conflicting with ``str`` attributes are suffixed
+    with an underscore, for example, ``title_``.
+
     Parameters:
         value: File content from FILE_HEADER info_offs and info_length.
 
@@ -1240,7 +1754,7 @@ class FileInfo(str):  # noqa: SLOT000
             value.strip().endswith('*END')
         ):
             msg = 'invalid SDT file info block'
-            raise ValueError(msg)
+            raise SdtFileError(msg)
 
         for line in value.splitlines()[1:-1]:
             try:
@@ -1248,9 +1762,12 @@ class FileInfo(str):  # noqa: SLOT000
             except ValueError:
                 pass
             else:
-                key = key.strip().lower()
-                if not key.startswith('_'):
-                    setattr(self, key, val.strip())
+                key = key.strip().lower().replace(' ', '_')
+                if not key or key.startswith('_'):
+                    continue
+                if hasattr(str, key):
+                    key += '_'
+                setattr(self, key, val.strip())
 
 
 class SetupBlock:
@@ -1276,55 +1793,53 @@ class SetupBlock:
     _binary_offset: int
     """Offset of structures in binary."""
 
-    _binary_size: int
-    """Size of structures in binary."""
-
     def __init__(self, value: bytes, /) -> None:
         if not value.startswith(b'*SETUP') or not (
             value.strip().endswith(b'*END')
         ):
             msg = 'invalid SDT setup block'
-            raise ValueError(msg)
+            raise SdtFileError(msg)
 
         self.ascii = ''
         self.binary = b''
         self.bh_bin_hdr = None
         self.spc_bin_hdr = None
         self._binary_offset = 0
-        self._binary_size = 0
 
         i = value.find(b'BIN_PARA_BEGIN')
         if i >= 0:
-            self.ascii = value[:i].decode('windows-1250')
+            self.ascii = value[:i].decode('windows-1250', errors='replace')
             self.binary = value[i:]
         else:
-            self.ascii = value.decode('windows-1250')
+            self.ascii = value.decode('windows-1250', errors='replace')
 
         if len(self.binary) >= 20:
-            self._binary_size = struct.unpack_from('<I', self.binary, 16)[0]
+            # skip 'BIN_PARA_BEGIN:\x00' and uint32 size of structures
             self._binary_offset = 20
 
             dtype1 = numpy.dtype(SETUP_BIN_HDR)
             if len(self.binary) >= 20 + dtype1.itemsize:
-                self.bh_bin_hdr = numpy.rec.fromstring(
+                rec = numpy.rec.fromstring(
                     # type: ignore[call-overload]
                     self.binary,
                     dtype=dtype1,
                     shape=1,
                     offset=self._binary_offset,
                     byteorder='<',
-                )[0]
+                )
+                self.bh_bin_hdr = rec[0]
 
             dtype2 = numpy.dtype(SETUP_BIN_SPCHDR)
             if len(self.binary) >= 20 + dtype1.itemsize + dtype2.itemsize:
-                self.spc_bin_hdr = numpy.rec.fromstring(
+                rec = numpy.rec.fromstring(
                     # type: ignore[call-overload]
                     self.binary,
                     dtype=dtype2,
                     shape=1,
                     offset=self._binary_offset + dtype1.itemsize,
                     byteorder='<',
-                )[0]
+                )
+                self.spc_bin_hdr = rec[0]
 
     def _read_record(
         self,
@@ -1349,10 +1864,10 @@ class SetupBlock:
             return None
 
         try:
-            number: slice | int = slice(int(record[name + '_number']))
+            number: int | None = int(record[name + '_number'])
         except ValueError:
             # no _number field, return single record
-            number = 0
+            number = None
 
         size = int(record[name + '_size'])
         if truncate:
@@ -1370,11 +1885,13 @@ class SetupBlock:
         records = numpy.rec.fromstring(  # type: ignore[call-overload]
             self.binary,
             dtype=dtype_,
-            shape=1,
+            shape=1 if number is None else number,
             offset=self._binary_offset + record[name + '_offs'],
             byteorder='<',
         )
-        return records[number]  # type: ignore[no-any-return]
+        if number is None:
+            return records[0]  # type: ignore[no-any-return]
+        return records  # type: ignore[no-any-return]
 
     @property
     def spc_bin_hdr_ext(self) -> numpy.recarray[Any, Any] | None:
@@ -1386,25 +1903,9 @@ class SetupBlock:
     @property
     def gvd_param(self) -> numpy.recarray[Any, Any] | None:
         """GVDParam structure."""
-        try:
-            size = int(self.spc_bin_hdr['GVD_size'])  # type: ignore[index]
-        except (TypeError, ValueError):
-            return None
-
-        dtype = SETUP_BIN_GVDPARAM.copy()
-        del size
-        # TODO: how to use GVD_size?
-        # if size == 110:
-        #     dtype[2] = ('gvd_data', SETUP_BIN_GVDDATA[:-29])
-        # elif size == 86:
-        #     TODO
-        # elif size == 84:
-        #     TODO
-        # elif size == 64:
-        #     TODO
-
+        # TODO: support GVD_size variants (110, 86, 84, 64 bytes)
         return self._read_record(
-            self.spc_bin_hdr, 'GVD', dtype, truncate=False
+            self.spc_bin_hdr, 'GVD', SETUP_BIN_GVDPARAM, truncate=False
         )
 
     # TODO: parse more binary data structures here
@@ -1471,16 +1972,16 @@ class BlockType:
     """Data is compressed."""
 
     contents: str
-    """BLOCK_CONTENT."""
+    """Data block contents, for example, ``'IMG_BLOCK'`` (BLOCK_CONTENT)."""
 
     dtype: numpy.dtype[Any]
-    """BLOCK_DTYPE."""
+    """Data type of data block elements (BLOCK_DTYPE)."""
 
     lz4: bool
     """Data is compressed with LZ4."""
 
     mode: str
-    """BLOCK_CREATION."""
+    """Mode of data block creation, for example, ``'MEAS_DATA'``."""
 
     def __init__(self, value: int, /) -> None:
         value = int(value)
@@ -2075,9 +2576,12 @@ def sdtwrite(
             File name or writable binary stream.
         data:
             TCSPC histogram image of shape ``(scan_y, scan_x, adc_re)``.
-            The dtype must be ``uint16`` or ``uint32``.
+            The dtype must be unsigned integer of at most 32 bits.
+            Data are stored as ``uint16`` or ``uint32``.
+            Image dimensions are zero-padded to the next power of two
+            in file. The reader crops the padding.
         tac_r:
-            TAC range in s.
+            TAC range in s, positive and finite.
             Sets ``MeasureInfo.tac_r``.
             Represents the full TCSPC acquisition window, typically equal to
             the laser sync period (inverse of the repetition rate).
@@ -2096,10 +2600,12 @@ def sdtwrite(
         image_size:
             Physical image field of view in micrometers.
             Sets ``MeasureInfoExt.image_size``.
+            Ignored with a warning if ``meas_mode`` is ``'image'``.
         mod_type:
             BH module type string, for example ``'SPC-150'``.
             Sets ``MeasureInfo.mod_type`` and encodes the module code in
             ``FILE_HEADER.revision``.
+            Unknown module types are encoded as SPC-150 with a warning.
         timestamp:
             Measurement date and time.
             Sets ``MeasureInfo.time`` and ``MeasureInfo.date``.
@@ -2107,8 +2613,11 @@ def sdtwrite(
         title:
             Text written to ``Title`` line of ``*IDENTIFICATION`` block.
             Only the first line is written.
+            Characters not encodable in windows-1250 are replaced.
         contents:
             Text written to ``Contents`` line of ``*IDENTIFICATION`` block.
+            Only the first line is written.
+            Characters not encodable in windows-1250 are replaced.
         compress:
             Compress data block with ZIP (deflate).
             Defaults to False.
@@ -2167,6 +2676,11 @@ def sdtwrite(
         if pix_time is not None:
             col_t = float(pix_time) * orig_x * orig_y
 
+    tac_r = float(tac_r)
+    if not 0.0 < tac_r < math.inf:
+        msg = f'{tac_r=} must be positive and finite'
+        raise ValueError(msg)
+
     tac_g = int(tac_g)
     if not 1 <= tac_g <= 15:
         msg = f'{tac_g=} out of range [1, 15]'
@@ -2218,7 +2732,7 @@ def sdtwrite(
             '',
             '',
         )
-    ).encode('windows-1250')
+    ).encode('windows-1250', errors='replace')
 
     # Setup block: minimal ASCII + BHBinHdr + SPCBinHdr
     bh_hdr = numpy.zeros(1, dtype=numpy.dtype(SETUP_BIN_HDR))
@@ -2246,7 +2760,14 @@ def sdtwrite(
         )
     )
 
-    module_code = {v: k for k, v in MODULE_CODES.items()}.get(mod_type, 0x28)
+    module_code = {v: k for k, v in MODULE_CODES.items()}.get(mod_type)
+    if module_code is None:
+        warnings.warn(
+            f'unknown {mod_type=!r}, encoding module code of SPC-150',
+            UserWarning,
+            stacklevel=2,
+        )
+        module_code = 0x28
     file_revision = (module_code << 4) | 15
 
     # MeasureInfo block
@@ -2298,8 +2819,16 @@ def sdtwrite(
         mi['pix_time'] = pix_time
         mi['HISTInfoExt']['pixel_time'] = pix_time
     if image_size is not None:
-        mi['extension_used'] = 1
-        mi['minfo_ext']['image_size'] = image_size
+        if meas_mode == 'image':
+            # MeasureInfo is truncated to 512 bytes, excluding minfo_ext
+            warnings.warn(
+                'image_size is ignored for meas_mode="image"',
+                UserWarning,
+                stacklevel=2,
+            )
+        else:
+            mi['extension_used'] = 1
+            mi['minfo_ext']['image_size'] = image_size
 
     meas_info_bytes = mi.tobytes()
     if meas_mode == 'image':
@@ -2362,7 +2891,7 @@ def sdtwrite(
     fh['no_of_meas_desc_blocks'] = 1
     fh['meas_desc_block_length'] = len(meas_info_bytes)
     fh['header_valid'] = 0x5555
-    fh['reserved1'] = 1  # number of channels
+    fh['reserved1'] = 1  # number of data blocks if no_of_data_blocks=0x7FFF
     # compute checksum
     # sum of all 21 shorts in the 42-byte header must equal 0x55AA
     file_header_bytes = fh.tobytes()
@@ -2511,9 +3040,7 @@ def lz4frame_decode(data: bytes | memoryview, out: NDArray[Any], /) -> int:
 def indent(*args: Any) -> str:
     """Return joined string representations of objects with indented lines."""
     text = '\n'.join(str(arg) for arg in args)
-    return '\n'.join(
-        ('  ' + line if line else line) for line in text.splitlines() if line
-    )[2:]
+    return '\n'.join('  ' + line for line in text.splitlines() if line)[2:]
 
 
 def stripnull(
@@ -2562,7 +3089,7 @@ def logger() -> logging.Logger:
 
 
 def askopenfilename(**kwargs: Any) -> str:
-    """Return file name(s) from Tkinter's file open dialog."""
+    """Return file name from Tkinter's file open dialog."""
     from tkinter import Tk, filedialog
 
     root = Tk()
@@ -2616,7 +3143,8 @@ def main(argv: list[str] | None = None) -> int:
             with SdtFile(fname) as sdt:
                 duration = time.perf_counter() - start
                 print(sdt, end='\n\n')  # noqa: T201
-                for i, data in enumerate(sdt.data):
+                for i, block in enumerate(sdt.blocks):
+                    data = block.asarray()
                     print(f'{data.shape} {data.dtype}')  # noqa: T201
                     if imshow is not None:
                         imshow(
