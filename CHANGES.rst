@@ -4,6 +4,20 @@
 Revisions
 =========
 
+2026.12.4
+
+- Read SdtFile.data items lazily (breaking).
+- Add DataBlock class to read data blocks on demand via SdtFile.blocks.
+- Deprecate SdtFile.data and times properties in favor of SdtFile.blocks.
+- Return tuples for SdtFile.measure_info and block_headers (breaking).
+- Return bin indices in SdtFile.times if time axis is unknown (breaking).
+- Return read-only views of uncompressed blocks in memory-mapped files.
+- Raise SdtFileError (a ValueError) for corrupted or unreadable files.
+- Fix reading setup records with multiple items.
+- Suffix FileInfo attributes conflicting with str with underscore (breaking).
+- Validate file header checksum.
+- Add imread function.
+
 2026.11.6
 
 - Fix reading files with more than 32767 data blocks.
