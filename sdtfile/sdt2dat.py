@@ -76,13 +76,15 @@ if TYPE_CHECKING:
 
 def sdtread(filename: str) -> tuple[NDArray[Any], NDArray[Any]]:
     """Return decay curve and time axis from Becker & Hickl SDT file."""
-    from sdtfile import BlockType, SdtFile
+    from sdtfile import SdtFile
 
     with SdtFile(filename) as sdt:
-        for i in range(len(sdt.data)):
-            bh = sdt.block_headers[i]
-            if BlockType(bh.block_type).contents == 'DECAY_BLOCK':
-                return sdt.data[i].squeeze(), sdt.times[i].squeeze()
+        for block in sdt.blocks:
+            if block.contents == 'DECAY_BLOCK':
+                times = block.coords.get(block.dims[-1])
+                if times is None:
+                    times = numpy.arange(block.shape[-1], dtype=numpy.float64)
+                return block.asarray().squeeze(), times
         msg = 'SDT file does not contain any DECAY_BLOCK'
         raise TypeError(msg)
 
