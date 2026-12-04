@@ -62,7 +62,7 @@ if 'sdist' in sys.argv:
         fh.write(fix_docstring_examples(readme))
 
     license = search(
-        r'(# Copyright.*?(?:\r\n|\r|\n))(?:\r\n|\r|\n)+""',
+        r'(# Copyright.*?(?:\r\n|\r|\n))(?:\r\n|\r|\n)',
         code,
         re.MULTILINE | re.DOTALL,
     )
@@ -112,7 +112,9 @@ setup(
     package_data={'sdtfile': ['py.typed']},
     python_requires='>=3.12',
     install_requires=['numpy>=2.1'],
-    extras_require={'all': ['imagecodecs', 'tifffile', 'matplotlib']},
+    extras_require={
+        'all': ['imagecodecs', 'xarray', 'tifffile', 'matplotlib']
+    },
     platforms=['any'],
     classifiers=[
         'Development Status :: 4 - Beta',
